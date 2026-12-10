@@ -617,3 +617,41 @@ def main():
 
 if __name__ == "__main__":
     main()
+from copy_engine import SmartMoneyCopyEngine
+from smart_sources import build_snapshots_from_smart_sources
+
+_copy_engine = SmartMoneyCopyEngine(
+    volume_spike_threshold=float(os.getenv("COPY_VOL_SPIKE_RATIO", "2.0")),
+    trailing_trail_pct=float(os.getenv("COPY_TRAIL_PCT", "0.05")),
+)
+
+
+def _fmt_12h_now() -> str:
+    tz_offset = int(os.getenv("TZ_OFFSET_HOURS", "3"))
+    dt = datetime.now(timezone.utc) + timedelta(hours=tz_offset)
+    period = "ص" if dt.hour < 12 else "م"
+    h12 = dt.hour % 12
+    if h12 == 0:
+        h12 = 12
+    return f"{h12:02d}:{dt.minute:02d} {period}"
+
+
+def run_smart_copy_hook(send_tg_func) -> None:
+    stamp = _fmt_12h_now()
+
+    if os.getenv("STOP_ALL_TRADING", "0") == "1" or _copy_engine.kill_all_active:
+        res = _copy_engine.stop_everything_now("تم تفعيل الإيقاف الفوري عند الوصول")
+        msg = (
+            f"⛔ إيقاف شامل لمحرك النسخ ({stamp})\n"
+            f"• الحالة: متوقف بالكامل\n"
+            f"• السبب: {res['reason']}\n"
+            f"• الصفقات المتأثرة: {res['affected_positions']}"
+        )
+        send_tg_func(msg)
+        return
+
+    snapshots = build_snapshots_from_smart_sources()
+    for snap in snapshots:
+        status_text = _copy_engine.process_snapshot(snap)
+        if any(tag in status_text for tag in ["🟢", "🔴", "🟡", "🟠"]):
+            send_tg_func(f"🤖 محرك النسخ ({stamp})\n{status_text}")
