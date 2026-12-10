@@ -1,12 +1,4 @@
-name: Telegram Trading Bot
-
-on:
-  schedule:
-    - cron: "*/15 * * * *"
-  workflow_dispatch:
-
-jobs:
-  name: Telegram Trading Bot
+namename: Telegram Trading Bot
 
 on:
   schedule:
@@ -29,6 +21,17 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Run single cycle
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+          GEMINI_KEY: ${{ secrets.GEMINI_KEY }}
+          GEMINI_MODEL: gemini-flash-lite-latest
+          TZ_OFFSET_HOURS: "3"
+          RUN_ONCE: "1"
+          SEND_START_MSG: "1"
+          STOP_ALL_TRADING: "0"
+        run: python bot.py
+
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHAT_ID: ${{ secrets.CHAT_ID }}
