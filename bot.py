@@ -654,8 +654,7 @@ def run_smart_copy_hook(send_tg_func) -> None:
     for snap in snapshots:
         status_text = _copy_engine.process_snapshot(snap)
         if any(tag in status_text for tag in ["🟢", "🔴", "🟡", "🟠"]):
-            send_tg_func(f"🤖 محرك النسخ ({stamp})\n{status_text}'' )
-
+            send_tg_func(f"🤖 محرك النسخ ({stamp})\n{status_text}")
     
 from copy_engine import run_copy_engine_cycle
 
