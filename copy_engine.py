@@ -4,6 +4,16 @@ from typing import Any, Dict, List, Optional
 from smart_sources import collect_smart_money_snapshots
 
 
+def _to_float(value: Any) -> Optional[float]:
+    """تحويل القيمة بأمان إلى float مع إرجاع None عند تعذر التحويل."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def is_trading_stopped() -> bool:
     """التحقق من مفتاح الإيقاف الطارئ STOP_ALL_TRADING."""
     val = str(os.getenv("STOP_ALL_TRADING", "0")).strip().lower()
@@ -15,20 +25,24 @@ def evaluate_six_conditions(activity: Dict[str, Any]) -> Dict[str, Any]:
     تقييم الشروط الستة الصارمة لنسخ الشراء:
     1. محفظة المطور < 5%
     2. حصة أكبر 10 ملاك < 35%
-    3. عدم وجود شراء مجمّع (no bundled buys)
+    3. عدم وجود شراء مجمع (no bundled buys)
     4. السيولة مقفلة (liquidity locked)
     5. تغير السعر خلال ساعة <= 100%
     6. استمرار المحفظة الذكية في الاحتفاظ (still holding)
     """
-    metrics = activity.get("metrics") or {}
-    dev_pct = metrics.get("dev_wallet_pct")
-    top10_pct = metrics.get("top10_holders_pct")
+    safe_activity = activity if isinstance(activity, dict) else {}
+    raw_metrics = safe_activity.get("metrics")
+    metrics = raw_metrics if isinstance(raw_metrics, dict) else {}
+
+    dev_pct = _to_float(metrics.get("dev_wallet_pct"))
+    top10_pct = _to_float(metrics.get("top10_holders_pct"))
     bundled_buys = metrics.get("bundled_buys")
     liq_locked = metrics.get("liquidity_locked")
-    chg_1h = metrics.get("price_change_1h_pct")
-    still_holding = bool(activity.get("still_holding", False))
+    chg_1h = _to_float(metrics.get("price_change_1h_pct"))
+    still_holding = bool(safe_activity.get("still_holding", False))
+    has_new_buy = bool(safe_activity.get("has_new_buy", True))
 
-    checks = {
+    checks: Dict[str, bool] = {
         "dev_under_5pct": (dev_pct is not None and dev_pct < 5.0),
         "top10_under_35pct": (top10_pct is not None and top10_pct < 35.0),
         "no_bundled_buys": (bundled_buys is False),
@@ -38,7 +52,7 @@ def evaluate_six_conditions(activity: Dict[str, Any]) -> Dict[str, Any]:
     }
 
     passed_count = sum(1 for ok in checks.values() if ok)
-    all_passed = bool(activity.get("has_new_buy")) and all(checks.values())
+    all_passed = all(checks.values()) and has_new_buy
 
     return {
         "passed": all_passed,
@@ -60,62 +74,83 @@ def evaluate_dynamic_exit(
     - تفعيل وقف متحرك عند ارتفاع الحجم (volume spike).
     - خروج إذا خرجت المحفظة الذكية.
     """
-    if smart_wallet_exited:
+    if bool(smart_wallet_exited):
         return {"action": "EXIT_NOW", "reason": "خروج المحفظة الذكية من المركز"}
 
-    if entry_price is not None and current_price is not None and current_price < entry_price:
+    entry_val = _to_float(entry_price)
+    current_val = _to_float(current_price)
+    if entry_val is not None and current_val is not None and current_val < entry_val:
         return {"action": "EXIT_NOW", "reason": "هبوط السعر أسفل سعر الدخول"}
 
-    if volume_spike:
-        return {"action": "TRAILING_STOP", "reason": "تفعيل وقف متحرك بسبب ارتفاع الحجم (Volume Spike)"}
+    if bool(volume_spike):
+        return {"action": "TRAILING_STOP", "reason": "تفعيل وقف متحرك بسبب ارتفاع الحجم"}
 
-    return {"action": "HOLD", "reason": "الاستمرار ضمن القواعد الحالية"}
+    return {"action": "HOLD", "reason": "الاستمرار وفق القواعد الحالية"}
 
 
 def run_copy_engine_cycle(wallets_file: str = "smart_wallets.json") -> Dict[str, Any]:
-    """تشغيل دورة محرك النسخ وتجهيز ملخص واضح لحالة المحافظ وسولانا والشروط الستة."""
+    """تنفيذ دورة النسخ وتجهيز ملخص واضح لحالة المحافظ وسولانا والشروط الستة."""
     stopped = is_trading_stopped()
-    collected = collect_smart_money_snapshots(wallets_file)
-    snapshots: List[Dict[str, Any]] = collected.get("snapshots", [])
+
+    try:
+        raw_collected = collect_smart_money_snapshots(wallets_file=wallets_file)
+    except TypeError:
+        raw_collected = collect_smart_money_snapshots()
+
+    collected = raw_collected if isinstance(raw_collected, dict) else {}
+    raw_snapshots = collected.get("snapshots")
+    snapshots: List[Dict[str, Any]] = (
+        [x for x in raw_snapshots if isinstance(x, dict)]
+        if isinstance(raw_snapshots, list)
+        else []
+    )
 
     approved_copies: List[Dict[str, Any]] = []
     evaluated_items: List[Dict[str, Any]] = []
 
     for item in snapshots:
         eval_res = evaluate_six_conditions(item)
-        evaluated_items.append({
-            "wallet": item.get("wallet"),
-            "chain": item.get("chain"),
-            "token": item.get("token"),
-            "passed_count": eval_res["passed_count"],
-            "passed": eval_res["passed"],
-            "note": item.get("note", ""),
-        })
-        if not stopped and eval_res["passed"]:
-            approved_copies.append({
+        evaluated_items.append(
+            {
                 "wallet": item.get("wallet"),
                 "chain": item.get("chain"),
                 "token": item.get("token"),
-                "status": "APPROVED_TO_COPY",
-            })
+                "passed": eval_res["passed"],
+                "passed_count": eval_res["passed_count"],
+                "note": item.get("note", ""),
+            }
+        )
+
+        if not stopped and eval_res["passed"]:
+            approved_copies.append(
+                {
+                    "wallet": item.get("wallet"),
+                    "chain": item.get("chain"),
+                    "token": item.get("token"),
+                    "status": "APPROVED_TO_COPY",
+                }
+            )
+
+    total_wallets = int(_to_float(collected.get("total_wallets")) or 0)
+    solana_wallets_count = int(_to_float(collected.get("solana_wallets_count")) or 0)
 
     summary_lines = [
-        "🐋 حالة تتبع المحافظ والأموال الذكية (سولانا + الشروط الـ6):",
-        f"• مفتاح الطوارئ (STOP_ALL_TRADING): {'مفعّل (إيقاف شامل)' if stopped else 'غير مفعّل (نشط)'}",
-        f"• إجمالي المحافظ المراقبة: {collected.get('total_wallets', 0)} | محافظ سولانا: {collected.get('solana_wallets_count', 0)}",
-        "• الشروط الـ6 المفعّلة: مطور < 5% | كبار 10 < 35% | بلا شراء مجمّع | سيولة مقفلة | تغير 1س <= 100% | استمرار احتفاظ المحفظة",
-        "• قواعد الخروج المفعّلة: خروج فوري أسفل الدخول | وقف متحرك عند قفزة الحجم | خروج عند خروج المحفظة الذكية",
+        "حالة تتبع المحافظ والأموال الذكية (سولانا + الشروط الـ6)",
+        f"مفتاح الطوارئ (STOP_ALL_TRADING): {'إيقاف شامل' if stopped else 'نشط'}",
+        f"إجمالي المحافظ المراقبة: {total_wallets} | محافظ سولانا: {solana_wallets_count}",
+        "الشروط: مطور < 5% | أكبر 10 < 35% | بدون شراء مجمع | سيولة مقفلة | تغير 1س <= 100% | استمرار احتفاظ المحفظة",
+        "الخروج الديناميكي: خروج عند كسر الدخول | وقف متحرك عند قفزة الحجم | خروج عند خروج المحفظة الذكية",
     ]
 
-    if collected.get("total_wallets", 0) == 0:
-        summary_lines.append("• الحالة الحالية: لا توجد محافظ سولانا مضافة في smart_wallets.json بعد (جاهز ومفعّل بانتظار إضافة محفظة أو مصدر بيانات لحظي).")
+    if total_wallets == 0:
+        summary_lines.append("لا توجد محافظ سولانا مضافة في القائمة حالياً.")
     else:
-        summary_lines.append(f"• صفقات النسخ المعتمدة في هذه الدورة: {len(approved_copies)}")
+        summary_lines.append(f"عدد فرص النسخ المعتمدة في هذه الدورة: {len(approved_copies)}")
 
     return {
         "stopped": stopped,
-        "total_wallets": collected.get("total_wallets", 0),
-        "solana_wallets_count": collected.get("solana_wallets_count", 0),
+        "total_wallets": total_wallets,
+        "solana_wallets_count": solana_wallets_count,
         "approved_copies": approved_copies,
         "evaluated_items": evaluated_items,
         "summary_text": "\n".join(summary_lines),
