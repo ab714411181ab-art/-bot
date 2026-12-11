@@ -658,3 +658,12 @@ def run_smart_copy_hook(send_tg_func) -> None:
 
 
     
+from copy_engine import run_copy_engine_cycle
+
+
+def build_smart_money_report(wallets_file: str = "smart_wallets.json") -> str:
+    """تشغيل دورة محرك النسخ وإرجاع الملخص الكامل جاهزًا للسجل وتليجرام."""
+    cycle_result = run_copy_engine_cycle(wallets_file=wallets_file)
+    summary_text = cycle_result.get("summary_text", "")
+    print(summary_text)
+    return summary_text
