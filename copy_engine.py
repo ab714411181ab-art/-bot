@@ -134,7 +134,7 @@ def run_copy_engine_cycle(wallets_file: str = "smart_wallets.json") -> Dict[str,
     total_wallets = int(_to_float(collected.get("total_wallets")) or 0)
     solana_wallets_count = int(_to_float(collected.get("solana_wallets_count")) or 0)
 
-    summary_lines = [
+    run-bot = [
         "حالة تتبع المحافظ والأموال الذكية (سولانا + الشروط الـ6)",
         f"مفتاح الطوارئ (STOP_ALL_TRADING): {'إيقاف شامل' if stopped else 'نشط'}",
         f"إجمالي المحافظ المراقبة: {total_wallets} | محافظ سولانا: {solana_wallets_count}",
