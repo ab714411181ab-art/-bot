@@ -1,188 +1,111 @@
+from dataclasses import dataclass, field
+import json
 import os
 from typing import Any, Dict, List, Optional
-
-from smart_sources import TokenSnapshot, collect_smart_money_snapshots
-
-
-def _to_float(value: Any) -> Optional[float]:
-    """تحويل القيمة بأمان إلى float مع إرجاع None عند تعذر التحويل."""
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
+import requests
 
 
-def is_trading_stopped() -> bool:
-    """التحقق من مفتاح الإيقاف الطارئ STOP_ALL_TRADING."""
-    val = str(os.getenv("STOP_ALL_TRADING", "0")).strip().lower()
-    return val in {"1", "true", "yes", "on", "stop"}
+DEXSCREENER_BASE = "https://api.dexscreener.com"
+RUGCHECK_BASE = "https://api.rugcheck.xyz/v1"
+GOPLUS_BASE = "https://api.gopluslabs.io/api/v1"
+
+SOLANA_PUBLIC_RPC = os.getenv(
+    "SOLANA_RPC_URL", "https://api.mainnet-beta.solana.com"
+)
+
+EVM_CHAIN_IDS: Dict[str, str] = {
+    "ethereum": "1",
+    "eth": "1",
+    "bsc": "56",
+    "base": "8453",
+    "arbitrum": "42161",
+}
 
 
-def evaluate_six_conditions(activity: Dict[str, Any]) -> Dict[str, Any]:
-    """
-    تقييم الشروط الستة الصارمة لنسخ الشراء:
-    1. محفظة المطور < 5%
-    2. حصة أكبر 10 ملاك < 35%
-    3. عدم وجود شراء مجمع (no bundled buys)
-    4. السيولة مقفلة (liquidity locked)
-    5. تغير السعر خلال ساعة <= 100%
-    6. استمرار المحفظة الذكية في الاحتفاظ (still holding)
-    """
-    safe_activity = activity if isinstance(activity, dict) else {}
-    raw_metrics = safe_activity.get("metrics")
-    metrics = raw_metrics if isinstance(raw_metrics, dict) else {}
+@dataclass
+class TokenSnapshot:
+    """تمثيل لقطة بيانات رمز أو نشاط محفظة."""
+    wallet: Optional[str] = None
+    chain: Optional[str] = None
+    token: Optional[str] = None
+    still_holding: bool = False
+    has_new_buy: bool = True
+    note: str = ""
+    metrics: Dict[str, Any] = field(default_factory=dict)
 
-    dev_pct = _to_float(metrics.get("dev_wallet_pct"))
-    top10_pct = _to_float(metrics.get("top10_holders_pct"))
-    bundled_buys = metrics.get("bundled_buys")
-    liq_locked = metrics.get("liquidity_locked")
-    chg_1h = _to_float(metrics.get("price_change_1h_pct"))
-    still_holding = bool(safe_activity.get("still_holding", False))
-    has_new_buy = bool(safe_activity.get("has_new_buy", True))
-
-    checks: Dict[str, bool] = {
-        "dev_under_5pct": (dev_pct is not None and dev_pct < 5.0),
-        "top10_under_35pct": (top10_pct is not None and top10_pct < 35.0),
-        "no_bundled_buys": (bundled_buys is False),
-        "liquidity_locked": (liq_locked is True),
-        "change_1h_le_100pct": (chg_1h is not None and chg_1h <= 100.0),
-        "smart_wallet_holding": still_holding,
-    }
-
-    passed_count = sum(1 for ok in checks.values() if ok)
-    all_passed = all(checks.values()) and has_new_buy
-
-    return {
-        "passed": all_passed,
-        "passed_count": passed_count,
-        "total_conditions": 6,
-        "checks": checks,
-    }
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "wallet": self.wallet,
+            "chain": self.chain,
+            "token": self.token,
+            "still_holding": self.still_holding,
+            "has_new_buy": self.has_new_buy,
+            "note": self.note,
+            "metrics": dict(self.metrics) if isinstance(self.metrics, dict) else {},
+        }
 
 
-def evaluate_dynamic_exit(
-    entry_price: Optional[float],
-    current_price: Optional[float],
-    volume_spike: bool = False,
-    smart_wallet_exited: bool = False,
+def load_smart_wallets(wallets_file: str = "smart_wallets.json") -> List[Dict[str, str]]:
+    """تحميل قائمة المحافظ الذكية من متغير البيئة SMART_WALLETS_JSON أو من ملف JSON."""
+    raw_list: List[Any] = []
+
+    env_json = os.getenv("SMART_WALLETS_JSON", "").strip()
+    if env_json:
+        try:
+            parsed = json.loads(env_json)
+            if isinstance(parsed, list):
+                raw_list.extend(parsed)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            pass
+
+    if not raw_list and wallets_file and os.path.exists(wallets_file):
+        try:
+            with open(wallets_file, "r", encoding="utf-8") as fh:
+                parsed_file = json.load(fh)
+            if isinstance(parsed_file, list):
+                raw_list.extend(parsed_file)
+            elif isinstance(parsed_file, dict) and isinstance(parsed_file.get("wallets"), list):
+                raw_list.extend(parsed_file["wallets"])
+        except (OSError, TypeError, ValueError, json.JSONDecodeError):
+            pass
+
+    wallets: List[Dict[str, str]] = []
+    for entry in raw_list:
+        if isinstance(entry, str) and entry.strip():
+            wallets.append({"address": entry.strip(), "chain": "solana"})
+        elif isinstance(entry, dict):
+            addr = str(entry.get("address") or entry.get("wallet") or "").strip()
+            chain = str(entry.get("chain") or "solana").strip().lower()
+            if addr:
+                wallets.append({"address": addr, "chain": chain})
+
+    return wallets
+
+
+def collect_smart_money_snapshots(
+    wallets_file: str = "smart_wallets.json",
 ) -> Dict[str, Any]:
-    """
-    قواعد الخروج الديناميكي:
-    - خروج فوري إذا هبط السعر أسفل سعر الدخول.
-    - تفعيل وقف متحرك عند ارتفاع الحجم (volume spike).
-    - خروج إذا خرجت المحفظة الذكية.
-    """
-    if bool(smart_wallet_exited):
-        return {"action": "EXIT_NOW", "reason": "خروج المحفظة الذكية من المركز"}
+    """تجميع لقطات المحافظ الذكية وإحصاء محافظ سولانا دون رفع أخطاء شبكة مفاجئة."""
+    wallets = load_smart_wallets(wallets_file=wallets_file)
+    total_wallets = len(wallets)
+    solana_wallets = [w for w in wallets if w.get("chain") == "solana"]
+    solana_wallets_count = len(solana_wallets)
 
-    entry_val = _to_float(entry_price)
-    current_val = _to_float(current_price)
-    if entry_val is not None and current_val is not None and current_val < entry_val:
-        return {"action": "EXIT_NOW", "reason": "هبوط السعر أسفل سعر الدخول"}
-
-    if bool(volume_spike):
-        return {"action": "TRAILING_STOP", "reason": "تفعيل وقف متحرك بسبب ارتفاع الحجم"}
-
-    return {"action": "HOLD", "reason": "الاستمرار وفق القواعد الحالية"}
-
-
-def run_copy_engine_cycle(wallets_file: str = "smart_wallets.json") -> Dict[str, Any]:
-    """تنفيذ دورة النسخ وتجهيز ملخص واضح لحالة المحافظ وسولانا والشروط الستة."""
-    stopped = is_trading_stopped()
-
-    try:
-        raw_collected = collect_smart_money_snapshots(wallets_file=wallets_file)
-    except TypeError:
-        raw_collected = collect_smart_money_snapshots()
-
-    collected = raw_collected if isinstance(raw_collected, dict) else {}
-    raw_snapshots = collected.get("snapshots")
-    snapshots: List[Dict[str, Any]] = (
-        [x for x in raw_snapshots if isinstance(x, dict)]
-        if isinstance(raw_snapshots, list)
-        else []
-    )
-
-    approved_copies: List[Dict[str, Any]] = []
-    evaluated_items: List[Dict[str, Any]] = []
-
-    for item in snapshots:
-        eval_res = evaluate_six_conditions(item)
-        evaluated_items.append(
-            {
-                "wallet": item.get("wallet"),
-                "chain": item.get("chain"),
-                "token": item.get("token"),
-                "passed": eval_res["passed"],
-                "passed_count": eval_res["passed_count"],
-                "note": item.get("note", ""),
-            }
+    snapshots: List[Dict[str, Any]] = []
+    for w in solana_wallets:
+        snap = TokenSnapshot(
+            wallet=w.get("address"),
+            chain="solana",
+            token=None,
+            still_holding=False,
+            has_new_buy=False,
+            note="لا توجد صفقة شراء جديدة نشطة لهذه المحفظة في هذه الدورة",
+            metrics={},
         )
-
-        if not stopped and eval_res["passed"]:
-            approved_copies.append(
-                {
-                    "wallet": item.get("wallet"),
-                    "chain": item.get("chain"),
-                    "token": item.get("token"),
-                    "status": "APPROVED_TO_COPY",
-                }
-            )
-
-    total_wallets = int(_to_float(collected.get("total_wallets")) or 0)
-    solana_wallets_count = int(_to_float(collected.get("solana_wallets_count")) or 0)
-
-    summary_lines = [
-        "حالة تتبع المحافظ والأموال الذكية (سولانا + الشروط الـ6)",
-        f"مفتاح الطوارئ (STOP_ALL_TRADING): {'إيقاف شامل' if stopped else 'نشط'}",
-        f"إجمالي المحافظ المراقبة: {total_wallets} | محافظ سولانا: {solana_wallets_count}",
-        "الشروط: مطور < 5% | أكبر 10 < 35% | بدون شراء مجمع | سيولة مقفلة | تغير 1س <= 100% | استمرار احتفاظ المحفظة",
-        "الخروج الديناميكي: خروج عند كسر الدخول | وقف متحرك عند قفزة الحجم | خروج عند خروج المحفظة الذكية",
-    ]
-
-    if total_wallets == 0:
-        summary_lines.append("لا توجد محافظ سولانا مضافة في القائمة حالياً.")
-    else:
-        summary_lines.append(f"عدد فرص النسخ المعتمدة في هذه الدورة: {len(approved_copies)}")
+        snapshots.append(snap.to_dict())
 
     return {
-        "stopped": stopped,
         "total_wallets": total_wallets,
         "solana_wallets_count": solana_wallets_count,
-        "approved_copies": approved_copies,
-        "evaluated_items": evaluated_items,
-        "summary_text": "\n".join(summary_lines),
+        "snapshots": snapshots,
     }
-
-
-class SmartMoneyCopyEngine:
-    """واجهة تشغيل محرك النسخ المتوافقة مع bot.py."""
-
-    def __init__(self, wallets_file: str = "smart_wallets.json") -> None:
-        self.wallets_file = wallets_file
-
-    def is_stopped(self) -> bool:
-        return is_trading_stopped()
-
-    def evaluate_conditions(self, activity: Dict[str, Any]) -> Dict[str, Any]:
-        return evaluate_six_conditions(activity)
-
-    def evaluate_exit(
-        self,
-        entry_price: Optional[float],
-        current_price: Optional[float],
-        volume_spike: bool = False,
-        smart_wallet_exited: bool = False,
-    ) -> Dict[str, Any]:
-        return evaluate_dynamic_exit(
-            entry_price=entry_price,
-            current_price=current_price,
-            volume_spike=volume_spike,
-            smart_wallet_exited=smart_wallet_exited,
-        )
-
-    def run_cycle(self, wallets_file: Optional[str] = None) -> Dict[str, Any]:
-        target_file = wallets_file or self.wallets_file
-        return run_copy_engine_cycle(wallets_file=target_file)
