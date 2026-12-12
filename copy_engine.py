@@ -1,5 +1,6 @@
 from dataclasses import dataclass, field
 import os
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from smart_sources import collect_smart_money_snapshots
@@ -28,7 +29,6 @@ class TokenSnapshot:
 
 
 def _to_float(value: Any) -> Optional[float]:
-    """تحويل القيمة بأمان إلى float مع إرجاع None عند تعذر التحويل."""
     if value is None or isinstance(value, bool):
         return None
     try:
@@ -38,7 +38,6 @@ def _to_float(value: Any) -> Optional[float]:
 
 
 def _to_bool(value: Any) -> bool:
-    """تحويل القيمة بأمان إلى bool."""
     if isinstance(value, bool):
         return value
     if value is None:
@@ -51,13 +50,10 @@ def _to_bool(value: Any) -> bool:
 
 
 def is_trading_stopped() -> bool:
-    """التحقق من مفتاح الإيقاف الطارئ STOP_ALL_TRADING."""
-    raw = os.getenv("STOP_ALL_TRADING", "false")
-    return _to_bool(raw)
+    return _to_bool(os.getenv("STOP_ALL_TRADING", "0"))
 
 
 def evaluate_buy_conditions(candidate: Dict[str, Any]) -> Dict[str, Any]:
-    """تقييم شروط الشراء الستة الصارمة لعملة مرشحة."""
     if not isinstance(candidate, dict):
         return {
             "passed": False,
@@ -87,7 +83,7 @@ def evaluate_buy_conditions(candidate: Dict[str, Any]) -> Dict[str, Any]:
     if not checks["top10_holders_under_35pct"]:
         reasons.append(f"نسبة أعلى 10 محافظ غير مطابقة ({top10_holders_pct}%)")
     if not checks["no_bundled_buys"]:
-        reasons.append("يوجد شراء مجمّع (bundled buys)")
+        reasons.append("يوجد شراء مجمّع")
     if not checks["liquidity_locked"]:
         reasons.append("السيولة غير مقفلة")
     if not checks["price_change_1h_le_100pct"]:
@@ -103,7 +99,6 @@ def evaluate_buy_conditions(candidate: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def evaluate_exit_conditions(position: Dict[str, Any]) -> Dict[str, Any]:
-    """تقييم قواعد الخروج الديناميكية لصفقة مفتوحة."""
     if not isinstance(position, dict):
         return {"should_exit": False, "reasons": []}
 
@@ -127,25 +122,73 @@ def evaluate_exit_conditions(position: Dict[str, Any]) -> Dict[str, Any]:
 
 
 class SmartMoneyCopyEngine:
-    """محرك نسخ صفقات المحافظ الذكية وإدارة الدورات."""
-
     def __init__(
         self,
         wallets_file: str = "smart_wallets.json",
+        volume_spike_threshold: float = 2.0,
+        trailing_trail_pct: float = 0.05,
         positions: Optional[List[Dict[str, Any]]] = None,
         candidates: Optional[List[Dict[str, Any]]] = None,
+        **kwargs: Any,
     ) -> None:
-        self.wallets_file = wallets_file
+        self.wallets_file = str(Path(wallets_file))
+        self.volume_spike_threshold = float(volume_spike_threshold)
+        self.trailing_trail_pct = float(trailing_trail_pct)
         self.positions: List[Dict[str, Any]] = list(positions) if positions else []
         self.candidates: List[Dict[str, Any]] = list(candidates) if candidates else []
+        self.extra_config: Dict[str, Any] = dict(kwargs)
+        self.stopped_manual: bool = False
+
+    def stop_everything_now(self, reason: str = "إيقاف طارئ") -> Dict[str, Any]:
+        self.stopped_manual = True
+        affected = len(self.positions)
+        self.positions = []
+        return {
+            "stopped": True,
+            "reason": str(reason),
+            "affected_positions": affected,
+        }
+
+    def process_snapshot(self, snap: Any) -> str:
+        if isinstance(snap, TokenSnapshot):
+            data = snap.to_dict()
+        elif isinstance(snap, dict):
+            data = snap
+        else:
+            return ""
+
+        wallet = str(data.get("wallet") or "").strip()
+        token = data.get("token")
+        has_new_buy = _to_bool(data.get("has_new_buy"))
+        still_holding = _to_bool(data.get("still_holding"))
+
+        if not wallet:
+            return ""
+
+        short_wallet = f"{wallet[:6]}...{wallet[-4:]}" if len(wallet) > 10 else wallet
+
+        if is_trading_stopped() or self.stopped_manual:
+            return f"🔴 محفظة {short_wallet}: متوقف بسبب مفتاح الإيقاف"
+
+        if has_new_buy and token:
+            metrics = data.get("metrics") if isinstance(data.get("metrics"), dict) else {}
+            eval_res = evaluate_buy_conditions(metrics)
+            if eval_res["passed"]:
+                return f"🟢 محفظة {short_wallet} | عملة {token}: مستوفية لشروط الشراء"
+            reasons_txt = "، ".join(eval_res["reasons"])
+            return f"🟡 محفظة {short_wallet} | عملة {token}: لم تستوفِ الشروط ({reasons_txt})"
+
+        if still_holding and token:
+            return f"🔵 محفظة {short_wallet} | عملة {token}: متابعة مستمرة"
+
+        return ""
 
     def run_cycle(
         self,
         candidates: Optional[List[Dict[str, Any]]] = None,
         positions: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
-        """تنفيذ دورة فحص كاملة وإرجاع ملخص منظم."""
-        stopped = is_trading_stopped()
+        stopped = is_trading_stopped() or self.stopped_manual
         snapshots_data = collect_smart_money_snapshots(wallets_file=self.wallets_file)
 
         active_positions = list(positions) if positions is not None else self.positions
@@ -191,7 +234,6 @@ class SmartMoneyCopyEngine:
         }
 
     def format_summary(self, cycle_result: Dict[str, Any]) -> str:
-        """تنسيق تقرير مختصر وواضح لنتيجة الدورة."""
         snaps = cycle_result.get("snapshots", {})
         total_w = snaps.get("total_wallets", 0)
         sol_w = snaps.get("solana_wallets_count", 0)
@@ -206,3 +248,14 @@ class SmartMoneyCopyEngine:
             f"المحافظ: {sol_w} سولانا من أصل {total_w}\n"
             f"المرشحون: {approved} مقبول | {rejected} مرفوض | {exits} خروج"
         )
+
+
+def run_copy_engine_cycle(wallets_file: str = "smart_wallets.json") -> Dict[str, Any]:
+    engine = SmartMoneyCopyEngine(
+        wallets_file=wallets_file,
+        volume_spike_threshold=float(os.getenv("COPY_VOL_SPIKE_RATIO", "2.0")),
+        trailing_trail_pct=float(os.getenv("COPY_TRAILING_PCT", "0.05")),
+    )
+    result = engine.run_cycle()
+    result["summary_text"] = engine.format_summary(result)
+    return result
